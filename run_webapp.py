@@ -7,6 +7,7 @@ import signal
 import socket
 import shutil
 from pathlib import Path
+from typing import Optional
 
 ROOT_DIR = Path(__file__).resolve().parent
 BACKEND_DIR = ROOT_DIR / "webapp" / "backend"
@@ -32,15 +33,24 @@ def kill_process_on_port(port: int):
     except Exception:
         pass
 
-def run_npm_install():
+def find_bun() -> Optional[str]:
+    """Locate the bun executable on PATH or in ~/.bun/bin."""
+    bun = shutil.which("bun")
+    if bun:
+        return bun
+    fallback = Path.home() / ".bun" / "bin" / ("bun.exe" if os.name == "nt" else "bun")
+    return str(fallback) if fallback.is_file() else None
+
+def run_bun_install():
     """Install frontend dependencies if node_modules does not exist."""
     node_modules = FRONTEND_DIR / "node_modules"
     if not node_modules.exists():
-        if shutil.which("npm") is None:
-            print("Warning: npm is not available, so frontend dependencies cannot be installed.")
+        bun = find_bun()
+        if bun is None:
+            print("Warning: bun is not available (https://bun.sh), so frontend dependencies cannot be installed.")
             return
-        print("Frontend node_modules not found. Installing dependencies...")
-        subprocess.run(["npm", "install"], cwd=str(FRONTEND_DIR), check=True)
+        print("Frontend node_modules not found. Installing dependencies with bun...")
+        subprocess.run([bun, "install"], cwd=str(FRONTEND_DIR), check=True)
         print("Frontend dependencies installed successfully.")
 
 def ensure_backend_environment() -> str:
@@ -97,8 +107,8 @@ def signal_handler(sig, frame):
     print("Webapp shut down completed.")
     sys.exit(0)
 
-def npm_is_available() -> bool:
-    return shutil.which("npm") is not None
+def bun_is_available() -> bool:
+    return find_bun() is not None
 
 def main():
     signal.signal(signal.SIGINT, signal_handler)
@@ -116,7 +126,7 @@ def main():
         kill_process_on_port(port)
 
     # 2. Check frontend dependencies
-    run_npm_install()
+    run_bun_install()
 
     # 3. Create datasets folder if missing
     datasets_dir = ROOT_DIR / "datasets"
@@ -145,10 +155,11 @@ def main():
     processes.append(p_backend)
 
     # 7. Start Vite Frontend
-    if npm_is_available():
+    bun = find_bun()
+    if bun is not None:
         print("Starting Frontend Vite React Server (http://localhost:5173)...")
         p_frontend = subprocess.Popen(
-            ["npm", "run", "dev"],
+            [bun, "run", "dev"],
             cwd=str(FRONTEND_DIR),
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
@@ -156,7 +167,7 @@ def main():
         )
         processes.append(p_frontend)
     else:
-        print("Warning: npm is not available. Skipping frontend startup and keeping the backend running.")
+        print("Warning: bun is not available (https://bun.sh). Skipping frontend startup and keeping the backend running.")
         p_frontend = None
 
     # 8. Stream Logs with prefixes
