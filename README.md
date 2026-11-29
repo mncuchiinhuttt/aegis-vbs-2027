@@ -129,9 +129,9 @@ machines running the same project resolve the same dependency versions.
 ```bash
 uv sync --frozen --group inference --group dev
 uv run --frozen --group inference --group dev python -m pytest -q tests
-npm --prefix webapp/frontend ci
-npm --prefix webapp/frontend run lint
-npm --prefix webapp/frontend run build
+bun install --cwd webapp/frontend --frozen-lockfile
+bun run --cwd webapp/frontend lint
+bun run --cwd webapp/frontend build
 ```
 
 These checks use no model weights, hosted VLM credentials or V3C videos. They validate contracts and buildability,
