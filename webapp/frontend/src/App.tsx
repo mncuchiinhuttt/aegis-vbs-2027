@@ -25,6 +25,10 @@ import {
   Film,
   MessageCircle,
   X,
+  ArrowLeft,
+  ArrowRight,
+  Download,
+  Activity,
 } from "lucide-react"
 
 import { Card, CardHeader, CardTitle, CardDescription, CardContent, CardFooter } from "@/components/ui/card"
@@ -40,6 +44,7 @@ import {
 } from "@/components/ui/select"
 import { ResultCard, type ResultHit } from "@/components/ResultCard"
 import { BrowseVideoDialog } from "@/components/BrowseVideoDialog"
+import { interactionLogger } from "@/lib/interactionLogger"
 
 const BACKEND_URL = import.meta.env.VITE_BACKEND_URL || ""
 
@@ -106,6 +111,23 @@ function Navbar() {
 // -------------------------------------------------------------
 type TaskMode = "kis-t" | "kis-c" | "kis-v" | "avs" | "vqa"
 
+interface LogStatus {
+  enabled: boolean
+  local_events: number
+  query_result_logs: number
+  dres_pushed: number
+  dres_failed: number
+  last_dres_error?: string | null
+}
+
+interface ResultSnapshot {
+  id: string
+  label: string
+  query: string
+  results: any[]
+  clarification?: string | null
+}
+
 function SearchView() {
   const [activeTab, setActiveTab] = useState<"single" | "batch">("single")
   
@@ -139,6 +161,21 @@ function SearchView() {
   const [kisVideoFile, setKisVideoFile] = useState<File | null>(null)
   const [videoDropActive, setVideoDropActive] = useState(false)
 
+  // Full-scale interaction logging + result history (Traversing) states
+  const [logStatus, setLogStatus] = useState<LogStatus | null>(null)
+  const [resultHistory, setResultHistory] = useState<ResultSnapshot[]>([])
+  const [historyIndex, setHistoryIndex] = useState<number>(-1)
+  const [currentResultSetId, setCurrentResultSetId] = useState<string>("init")
+  const resultSeqRef = useRef<number>(0)
+  const playerOpenAtRef = useRef<number | null>(null)
+  const playerLastTimeRef = useRef<number>(0)
+  const seekFromRef = useRef<number | null>(null)
+  const playerTargetRef = useRef<{ name: string; time: number; frameIdx?: number | null } | null>(null)
+  const queryMountRef = useRef<boolean>(true)
+  const extraQueryMountRef = useRef<boolean>(true)
+  const clarifMountRef = useRef<boolean>(true)
+  const lastScrollLogRef = useRef<number>(0)
+
   // VBS interactive-session states (Phase C backend / Phase D UI of the
   // batch-to-interactive plan): temporal query mode, video-browse dialog,
   // and DRES login/current-task so "Nộp câu trả lời" has a task_id to
@@ -148,9 +185,20 @@ function SearchView() {
   // fixed 2-query temporal search into an N-step chain (Exquisitor-inspired
   // sequence-chain matching, see HybridSearcher.temporal_chain_match).
   const [extraQueries, setExtraQueries] = useState<string[]>([""])
-  const addTemporalStep = () => setExtraQueries((prev) => (prev.length < 4 ? [...prev, ""] : prev))
+  const addTemporalStep = () =>
+    setExtraQueries((prev) => {
+      if (prev.length >= 4) return prev
+      const next = [...prev, ""]
+      interactionLogger.track("add_temporal_step", { step_count: next.length + 1 })
+      return next
+    })
   const removeTemporalStep = (idx: number) =>
-    setExtraQueries((prev) => (prev.length > 1 ? prev.filter((_, i) => i !== idx) : prev))
+    setExtraQueries((prev) => {
+      if (prev.length <= 1) return prev
+      const next = prev.filter((_, i) => i !== idx)
+      interactionLogger.track("remove_temporal_step", { step_count: next.length + 1, removed_idx: idx })
+      return next
+    })
   const updateTemporalStep = (idx: number, value: string) =>
     setExtraQueries((prev) => prev.map((v, i) => (i === idx ? value : v)))
 
@@ -169,7 +217,206 @@ function SearchView() {
   const isConversationalTask = taskMode === "kis-c"
   const isAvsTask = taskMode === "avs"
 
+  const fetchLogStatus = async () => {
+    try {
+      const response = await fetch(`${BACKEND_URL}/api/logs/status`)
+      if (response.ok) {
+        const data: LogStatus = await response.json()
+        setLogStatus(data)
+        interactionLogger.setEnabled(data.enabled)
+      }
+    } catch {
+      // Ignore transient status polling failures
+    }
+  }
+
+  useEffect(() => {
+    void fetchLogStatus()
+  }, [])
+
+  useEffect(() => {
+    interactionLogger.setContext({
+      taskMode,
+      taskId: currentTask?.task_id || currentTask?.taskId || currentTask?.id || undefined,
+      taskName: currentTask?.task_name || currentTask?.taskName || currentTask?.name || currentTask?.type || undefined,
+    })
+  }, [taskMode, currentTask])
+
+  useEffect(() => {
+    if (queryMountRef.current) {
+      queryMountRef.current = false
+      return
+    }
+    const timer = window.setTimeout(() => {
+      if (query.trim()) {
+        interactionLogger.track("text_input", { length: query.length }, query)
+      }
+    }, 800)
+    return () => window.clearTimeout(timer)
+  }, [query])
+
+  useEffect(() => {
+    if (extraQueryMountRef.current) {
+      extraQueryMountRef.current = false
+      return
+    }
+    const timer = window.setTimeout(() => {
+      const joined = extraQueries.map((s) => s.trim()).filter(Boolean)
+      if (temporalMode && joined.length > 0) {
+        interactionLogger.track("temporal_step_input", { step_count: extraQueries.length + 1 }, joined.join(" -> "))
+      }
+    }, 800)
+    return () => window.clearTimeout(timer)
+  }, [extraQueries, temporalMode])
+
+  useEffect(() => {
+    if (clarifMountRef.current) {
+      clarifMountRef.current = false
+      return
+    }
+    const timer = window.setTimeout(() => {
+      if (clarificationAnswer.trim()) {
+        interactionLogger.track("clarification_input", { length: clarificationAnswer.length }, clarificationAnswer)
+      }
+    }, 800)
+    return () => window.clearTimeout(timer)
+  }, [clarificationAnswer])
+
+  useEffect(() => {
+    if (activeTab !== "single" || results.length === 0) return
+    const handleScroll = () => {
+      const now = Date.now()
+      if (now - lastScrollLogRef.current < 500) return
+      lastScrollLogRef.current = now
+      interactionLogger.track("result_scroll", {
+        scroll_y: Math.round(window.scrollY),
+        result_set_id: currentResultSetId,
+      })
+    }
+    window.addEventListener("scroll", handleScroll, { passive: true })
+    return () => window.removeEventListener("scroll", handleScroll)
+  }, [activeTab, results.length, currentResultSetId])
+
+  const pushResultSnapshot = (
+    nextResults: any[],
+    label: string,
+    queryText: string,
+    nextClarification: string | null = null
+  ) => {
+    const id = `rs-${Date.now()}-${++resultSeqRef.current}`
+    setCurrentResultSetId(id)
+    setResults(nextResults)
+    setResultHistory((prev) => {
+      const base = prev.slice(0, historyIndex + 1)
+      const next = [...base, { id, label, query: queryText, results: nextResults, clarification: nextClarification }].slice(-25)
+      setHistoryIndex(next.length - 1)
+      return next
+    })
+  }
+
+  const goHistoryBack = () => {
+    if (historyIndex <= 0) return
+    const nextIdx = historyIndex - 1
+    const snap = resultHistory[nextIdx]
+    if (!snap) return
+    setHistoryIndex(nextIdx)
+    setCurrentResultSetId(snap.id)
+    setResults(snap.results)
+    setExpandedIndex(null)
+    setClarification(snap.clarification ?? null)
+    interactionLogger.track("history_back", {
+      history_index: nextIdx,
+      result_set_id: snap.id,
+      label: snap.label,
+      result_count: snap.results.length,
+    })
+  }
+
+  const goHistoryForward = () => {
+    if (historyIndex >= resultHistory.length - 1) return
+    const nextIdx = historyIndex + 1
+    const snap = resultHistory[nextIdx]
+    if (!snap) return
+    setHistoryIndex(nextIdx)
+    setCurrentResultSetId(snap.id)
+    setResults(snap.results)
+    setExpandedIndex(null)
+    setClarification(snap.clarification ?? null)
+    interactionLogger.track("history_forward", {
+      history_index: nextIdx,
+      result_set_id: snap.id,
+      label: snap.label,
+      result_count: snap.results.length,
+    })
+  }
+
+  const openPlayer = (name: string, time: number, frameIdx?: number | null) => {
+    playerOpenAtRef.current = Date.now()
+    playerLastTimeRef.current = time
+    seekFromRef.current = null
+    playerTargetRef.current = { name, time, frameIdx }
+    interactionLogger.track("open_player", {
+      source_file: name,
+      start_time: time,
+      frame_idx: frameIdx ?? null,
+    }, name)
+    setSelectedVideo({ name, time, frameIdx })
+  }
+
+  const closePlayer = () => {
+    const target = playerTargetRef.current
+    if (target) {
+      const durationMs = playerOpenAtRef.current ? Date.now() - playerOpenAtRef.current : 0
+      const finalTime = videoRef.current ? Number(videoRef.current.currentTime.toFixed(3)) : playerLastTimeRef.current
+      interactionLogger.track("close_player", {
+        source_file: target.name,
+        duration_ms: durationMs,
+        final_time: finalTime,
+      }, target.name)
+    }
+    playerOpenAtRef.current = null
+    playerTargetRef.current = null
+    seekFromRef.current = null
+    setSelectedVideo(null)
+  }
+
+  const handleToggleLogging = async () => {
+    const currentlyEnabled = logStatus?.enabled ?? interactionLogger.isEnabled()
+    const nextEnabled = !currentlyEnabled
+    if (!nextEnabled) {
+      await interactionLogger.flush()
+    }
+    try {
+      const response = await fetch(`${BACKEND_URL}/api/logs/config`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ enabled: nextEnabled }),
+      })
+      if (response.ok) {
+        const data: LogStatus = await response.json()
+        setLogStatus(data)
+        interactionLogger.setEnabled(data.enabled)
+      }
+    } catch {
+      interactionLogger.setEnabled(nextEnabled)
+    }
+  }
+
+  const handleExportLogs = async (format: "rivals" | "dres") => {
+    await interactionLogger.flush()
+    const url = `${BACKEND_URL}/api/logs/export?format=${format}`
+    const anchor = document.createElement("a")
+    anchor.href = url
+    anchor.download = format === "rivals" ? "vbs_rivals_logs.json" : "vbs_dres_v2_logs.json"
+    document.body.appendChild(anchor)
+    anchor.click()
+    document.body.removeChild(anchor)
+  }
+
   const handleTaskModeChange = (mode: TaskMode) => {
+    if (mode !== taskMode) {
+      interactionLogger.track("select_task_mode", { from: taskMode, to: mode }, mode)
+    }
     setTaskMode(mode)
     setTemporalMode(false)
     setResults([])
@@ -190,6 +437,7 @@ function SearchView() {
     setError(null)
     setKisVideoFile(file)
     setResults([])
+    interactionLogger.track("select_visual_clip", { filename: file.name, size_bytes: file.size }, file.name)
   }
 
   // -----------------------------------------------------------
@@ -204,6 +452,7 @@ function SearchView() {
     try {
       const formData = new FormData()
       formData.append("file", kisVideoFile)
+      formData.append("task_mode", taskMode)
       const response = await fetch(`${BACKEND_URL}/api/search-by-video`, {
         method: "POST",
         body: formData,
@@ -213,7 +462,8 @@ function SearchView() {
         throw new Error(errorData.detail || "Visual clip search failed")
       }
       const data = await response.json()
-      setResults(data.results || [])
+      pushResultSnapshot(data.results || [], "search_by_video", kisVideoFile.name)
+      void fetchLogStatus()
     } catch (err: any) {
       setError(err.message || "Visual clip search failed")
     } finally {
@@ -242,12 +492,14 @@ function SearchView() {
     setClarification(null)
 
     try {
+      await interactionLogger.flush()
       const endpoint = temporalMode ? "/api/temporal-search" : "/api/search"
       const body = temporalMode
-        ? { queries: [query, ...extraQueries] }
+        ? { queries: [query, ...extraQueries], task_mode: taskMode }
         : {
             type: queryType,
             query: requestQuery,
+            task_mode: taskMode,
             ...(exactSearch ? { exact: true } : {}),
             ...(verifyResults ? { verify: true } : {}),
             // KIS-C: sent separately from `query` (which still carries it
@@ -296,8 +548,10 @@ function SearchView() {
             },
           }))
         : (data.results || [])
-      setResults(normalized)
-      if (!temporalMode && data.clarification) setClarification(data.clarification)
+      const nextClarification = !temporalMode && data.clarification ? data.clarification : null
+      pushResultSnapshot(normalized, temporalMode ? "temporal_query" : taskMode, requestQuery, nextClarification)
+      if (nextClarification) setClarification(nextClarification)
+      void fetchLogStatus()
     } catch (err: any) {
       setError(err.message || "An unexpected error occurred.")
     } finally {
@@ -310,22 +564,24 @@ function SearchView() {
   // in-video search, DRES) - Phase D of the batch-to-interactive plan.
   // Each re-runs a search and swaps `results`, same as handleSearch above.
   // -----------------------------------------------------------
-  const runSessionSearch = async (endpoint: string, body: any) => {
+  const runSessionSearch = async (endpoint: string, body: any, label: string) => {
     setLoading(true)
     setError(null)
     setExpandedIndex(null)
     try {
+      await interactionLogger.flush()
       const response = await fetch(`${BACKEND_URL}${endpoint}`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body)
+        body: JSON.stringify({ ...body, task_mode: taskMode })
       })
       if (!response.ok) {
         const errorData = await response.json()
         throw new Error(errorData.detail || "Request failed")
       }
       const data = await response.json()
-      setResults(data.results || [])
+      pushResultSnapshot(data.results || [], label, query)
+      void fetchLogStatus()
     } catch (err: any) {
       setError(err.message || "An unexpected error occurred.")
     } finally {
@@ -334,16 +590,20 @@ function SearchView() {
   }
 
   const handleFeedback = (id: string, positive: boolean) => {
-    runSessionSearch("/api/feedback", positive ? { positive_ids: [id] } : { negative_ids: [id] })
+    void runSessionSearch(
+      "/api/feedback",
+      positive ? { positive_ids: [id] } : { negative_ids: [id] },
+      "rocchio_feedback"
+    )
   }
 
   const handleUseAsQuery = (id: string) => {
-    runSessionSearch("/api/query-by-example", { point_id: id })
+    void runSessionSearch("/api/query-by-example", { point_id: id }, "query_by_example")
   }
 
   const handleInVideoSearch = async (videoName: string) => {
     if (!query.trim()) return
-    await runSessionSearch("/api/in-video-search", { query, video_name: videoName })
+    await runSessionSearch("/api/in-video-search", { query, video_name: videoName }, "intra_video_query")
   }
 
   const handleBrowseVideo = (videoName: string) => setBrowsingVideo(videoName)
@@ -358,6 +618,7 @@ function SearchView() {
       setDresLoggedIn(true)
       const taskResponse = await fetch(`${BACKEND_URL}/api/dres/current-task`)
       if (taskResponse.ok) setCurrentTask(await taskResponse.json())
+      void fetchLogStatus()
     } catch (err: any) {
       setActionMessage(err.message || "DRES login failed")
     }
@@ -369,21 +630,24 @@ function SearchView() {
       return
     }
     try {
-      // Payload shape is unverified against a live DRES schema (see
-      // dres_client.py's docstring) - this is a best-effort KIS-style
-      // {mediaItemName, timestamp} guess, adjust once the real schema
-      // for VBS 2027's DRES instance is confirmed.
+      await interactionLogger.flush()
+      const isVqaText = taskMode === "vqa" && Boolean(hit.answer && hit.vqa_answer_valid)
+      const payload = isVqaText
+        ? { text: hit.answer }
+        : { mediaItemName: hit.payload.source_file, timestamp: hit.payload.timestamp }
       const response = await fetch(`${BACKEND_URL}/api/dres/submit`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           task_id: currentTask.task_id,
-          payload: { mediaItemName: hit.payload.source_file, timestamp: hit.payload.timestamp },
-          video_name: hit.payload.source_file,
+          payload,
+          ...(isVqaText ? {} : { video_name: hit.payload.source_file }),
           force,
+          task_mode: taskMode,
         }),
       })
       const data = await response.json()
+      void fetchLogStatus()
       if (response.ok) {
         setActionMessage(`Đã nộp: ${JSON.stringify(data)}`)
         return
@@ -532,7 +796,12 @@ function SearchView() {
       {/* Subnavigation Tabs */}
       <div className="vbs-tabs mb-6" role="tablist" aria-label="Search workspace">
         <button
-          onClick={() => setActiveTab("single")}
+          onClick={() => {
+            if (activeTab !== "single") {
+              interactionLogger.track("switch_tab", { from: activeTab, to: "single" }, "single")
+              setActiveTab("single")
+            }
+          }}
           className={`vbs-tab ${activeTab === "single" ? "vbs-tab-active" : ""}`}
           role="tab"
           aria-selected={activeTab === "single"}
@@ -541,7 +810,12 @@ function SearchView() {
           Live Search
         </button>
         <button
-          onClick={() => setActiveTab("batch")}
+          onClick={() => {
+            if (activeTab !== "batch") {
+              interactionLogger.track("switch_tab", { from: activeTab, to: "batch" }, "batch")
+              setActiveTab("batch")
+            }
+          }}
           className={`vbs-tab ${activeTab === "batch" ? "vbs-tab-active" : ""}`}
           role="tab"
           aria-selected={activeTab === "batch"}
@@ -556,8 +830,7 @@ function SearchView() {
       {/* ------------------------------------------------------- */}
       {activeTab === "single" && (
         <>
-          {/* DRES panel: login + current task display so "Nộp câu trả lời"
-              on each result card has a task_id to submit against. */}
+          {/* DRES panel: login + current task display + full-scale logging strip */}
           <Card className="vbs-session-card tech-card mb-4">
             <CardContent className="pt-4 pb-4 flex items-center justify-between gap-4 flex-wrap">
               <div className="flex items-center gap-3 text-left">
@@ -575,8 +848,52 @@ function SearchView() {
                 )}
                 </div>
               </div>
-              <div className="flex items-center gap-3">
+              <div className="flex items-center gap-2 flex-wrap">
                 {actionMessage && <span className="text-xs text-slate-500 max-w-xs truncate" title={actionMessage}>{actionMessage}</span>}
+                <button
+                  type="button"
+                  onClick={handleToggleLogging}
+                  title="Toggle ICMR '26 / DRES v2 full-scale interaction logging"
+                  className={`inline-flex items-center gap-1.5 text-xs font-bold px-2.5 py-1.5 rounded-lg border transition-colors ${
+                    (logStatus?.enabled ?? true)
+                      ? "bg-emerald-50 border-emerald-200 text-emerald-700 hover:bg-emerald-100"
+                      : "bg-slate-100 border-slate-200 text-slate-500 hover:bg-slate-200"
+                  }`}
+                >
+                  <Activity className="h-3.5 w-3.5" />
+                  {(logStatus?.enabled ?? true) ? "Logging ON" : "Logging OFF"}
+                  <span className="font-mono text-[11px] opacity-80">({logStatus?.local_events ?? 0})</span>
+                </button>
+                {logStatus && (logStatus.dres_pushed > 0 || logStatus.dres_failed > 0) && (
+                  <span
+                    className={`text-[11px] font-semibold px-2 py-1 rounded border ${
+                      logStatus.dres_failed > 0
+                        ? "bg-amber-50 border-amber-200 text-amber-700"
+                        : "bg-indigo-50 border-indigo-200 text-indigo-700"
+                    }`}
+                    title={logStatus.last_dres_error || "DRES log push status"}
+                  >
+                    DRES {logStatus.dres_pushed} ok{logStatus.dres_failed > 0 ? ` · ${logStatus.dres_failed} err` : ""}
+                  </span>
+                )}
+                <button
+                  type="button"
+                  onClick={() => void handleExportLogs("rivals")}
+                  title="Export full-scale RIVALS / ICMR '26 interaction logs"
+                  className="inline-flex items-center gap-1 text-xs font-bold px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 transition-colors"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  Export RIVALS
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleExportLogs("dres")}
+                  title="Export strict DRES v2 QueryEventLog + QueryResultLog"
+                  className="inline-flex items-center gap-1 text-xs font-bold px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 transition-colors"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  Export DRES
+                </button>
                 <button
                   onClick={handleDresLogin}
                   className="vbs-dark-button"
@@ -595,7 +912,11 @@ function SearchView() {
                   id="temporal-mode"
                   type="checkbox"
                   checked={temporalMode}
-                  onChange={(e) => setTemporalMode(e.target.checked)}
+                  onChange={(e) => {
+                    const next = e.target.checked
+                    setTemporalMode(next)
+                    interactionLogger.track("toggle_temporal_mode", { enabled: next }, String(next))
+                  }}
                   className="h-4 w-4"
                 />
                   <label htmlFor="temporal-mode" className="text-xs font-bold text-slate-600 uppercase tracking-wider">
@@ -610,7 +931,11 @@ function SearchView() {
                       id="exact-search"
                       type="checkbox"
                       checked={exactSearch}
-                      onChange={(e) => setExactSearch(e.target.checked)}
+                      onChange={(e) => {
+                        const next = e.target.checked
+                        setExactSearch(next)
+                        interactionLogger.track("toggle_exact_search", { enabled: next }, String(next))
+                      }}
                       className="h-4 w-4"
                     />
                     <label htmlFor="exact-search" className="text-xs font-bold text-slate-600 uppercase tracking-wider">
@@ -622,7 +947,11 @@ function SearchView() {
                       id="verify-results"
                       type="checkbox"
                       checked={verifyResults}
-                      onChange={(e) => setVerifyResults(e.target.checked)}
+                      onChange={(e) => {
+                        const next = e.target.checked
+                        setVerifyResults(next)
+                        interactionLogger.track("toggle_verify_results", { enabled: next }, String(next))
+                      }}
                       className="h-4 w-4"
                     />
                     <label htmlFor="verify-results" className="text-xs font-bold text-slate-600 uppercase tracking-wider">
@@ -733,6 +1062,7 @@ function SearchView() {
                           aria-label="Remove selected KIS-V clip"
                           onClick={(event) => {
                             event.stopPropagation()
+                            interactionLogger.track("clear_visual_clip", { filename: kisVideoFile.name }, kisVideoFile.name)
                             setKisVideoFile(null)
                           }}
                         >
@@ -888,13 +1218,39 @@ function SearchView() {
 
           {/* Results List */}
           {!loading && results.length > 0 && (
-            <div className="mb-6 text-left flex justify-between items-center bg-white/60 border border-slate-200/60 px-4 py-2 rounded-lg">
+            <div className="mb-6 text-left flex justify-between items-center gap-3 flex-wrap bg-white/60 border border-slate-200/60 px-4 py-2 rounded-lg">
               <p className="text-sm text-slate-500 font-semibold m-0">
                 <span className="text-indigo-600 font-bold">{results.length}</span> candidate shots for: "{query}"
               </p>
-              <Badge variant="outline" className="border-indigo-100 text-indigo-600 bg-indigo-50/50">
-                FusedDenseSparse
-              </Badge>
+              <div className="flex items-center gap-2">
+                {resultHistory.length > 1 && (
+                  <div className="inline-flex items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={goHistoryBack}
+                      disabled={historyIndex <= 0}
+                      title="Previous result set"
+                      className="inline-flex items-center gap-1 text-xs font-bold px-2 py-1 rounded border border-slate-200 bg-white text-slate-600 hover:bg-slate-50 disabled:opacity-40 disabled:cursor-not-allowed"
+                    >
+                      <ArrowLeft className="h-3 w-3" />
+                      Back
+                    </button>
+                    <button
+                      type="button"
+                      onClick={goHistoryForward}
+                      disabled={historyIndex >= resultHistory.length - 1}
+                      title="Next result set"
+                      className="inline-flex items-center gap-1 text-xs font-bold px-2 py-1 rounded border border-slate-200 bg-white text-slate-600 hover:bg-slate-50 disabled:opacity-40 disabled:cursor-not-allowed"
+                    >
+                      Forward
+                      <ArrowRight className="h-3 w-3" />
+                    </button>
+                  </div>
+                )}
+                <Badge variant="outline" className="border-indigo-100 text-indigo-600 bg-indigo-50/50">
+                  FusedDenseSparse
+                </Badge>
+              </div>
             </div>
           )}
 
@@ -902,12 +1258,13 @@ function SearchView() {
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
               {results.map((hit, idx) => (
                 <ResultCard
-                  key={hit.id || idx}
+                  key={`${currentResultSetId}-${hit.id || idx}`}
                   hit={hit}
                   idx={idx}
+                  resultSetId={currentResultSetId}
                   isExpanded={expandedIndex === idx}
                   onToggleExpand={() => setExpandedIndex(expandedIndex === idx ? null : idx)}
-                  onPlay={(name, time, frameIdx) => setSelectedVideo({ name, time, frameIdx })}
+                  onPlay={openPlayer}
                   onFeedback={handleFeedback}
                   onUseAsQuery={handleUseAsQuery}
                   onInVideoSearch={handleInVideoSearch}
@@ -1123,7 +1480,7 @@ function SearchView() {
                               <td className="px-4 py-3.5 text-center">
                                 {parsed ? (
                                   <button
-                                    onClick={() => setSelectedVideo({ name: parsed.video, time: parsed.time })}
+                                    onClick={() => openPlayer(parsed.video, parsed.time)}
                                     className="bg-indigo-50 hover:bg-indigo-100 text-indigo-650 p-1.5 rounded-lg border border-indigo-100 flex items-center justify-center transition-colors shadow-sm"
                                     title="Play Clip"
                                   >
@@ -1148,7 +1505,7 @@ function SearchView() {
 
       {/* Video Modal Player */}
       {selectedVideo && (
-        <Dialog open={!!selectedVideo} onOpenChange={(open) => !open && setSelectedVideo(null)}>
+        <Dialog open={!!selectedVideo} onOpenChange={(open) => !open && closePlayer()}>
           <DialogContent className="border-slate-200 bg-white p-0 overflow-hidden shadow-2xl rounded-xl">
             <DialogHeader className="p-6 pb-2">
               <DialogTitle className="text-slate-800 truncate pr-6">{selectedVideo.name}</DialogTitle>
@@ -1167,12 +1524,44 @@ function SearchView() {
                 autoPlay
                 className="w-full h-full object-contain"
                 src={`${BACKEND_URL}/api/media/video/${encodeURIComponent(selectedVideo.name)}`}
+                onPlay={(event) => {
+                  const cur = Number(event.currentTarget.currentTime.toFixed(3))
+                  playerLastTimeRef.current = cur
+                  interactionLogger.track("video_play", { source_file: selectedVideo.name, current_time: cur })
+                }}
+                onPause={(event) => {
+                  if (event.currentTarget.seeking) return
+                  const cur = Number(event.currentTarget.currentTime.toFixed(3))
+                  playerLastTimeRef.current = cur
+                  interactionLogger.track("video_pause", { source_file: selectedVideo.name, current_time: cur })
+                }}
+                onSeeking={() => {
+                  if (seekFromRef.current === null) {
+                    seekFromRef.current = playerLastTimeRef.current
+                  }
+                }}
+                onSeeked={(event) => {
+                  const toTime = Number(event.currentTarget.currentTime.toFixed(3))
+                  const fromTime = seekFromRef.current ?? playerLastTimeRef.current
+                  seekFromRef.current = null
+                  playerLastTimeRef.current = toTime
+                  interactionLogger.track("video_seek", {
+                    source_file: selectedVideo.name,
+                    from_time: fromTime,
+                    to_time: toTime,
+                  })
+                }}
+                onTimeUpdate={(event) => {
+                  if (!event.currentTarget.seeking) {
+                    playerLastTimeRef.current = Number(event.currentTarget.currentTime.toFixed(3))
+                  }
+                }}
               />
             </div>
 
             <div className="p-6 bg-slate-50 border-t border-slate-100 flex justify-end">
               <button
-                onClick={() => setSelectedVideo(null)}
+                onClick={closePlayer}
                 className="bg-indigo-600 hover:bg-indigo-500 text-white px-4 py-2 rounded-lg text-sm font-semibold transition-colors"
               >
                 Close Media Player
@@ -1187,7 +1576,7 @@ function SearchView() {
         onClose={() => setBrowsingVideo(null)}
         onPlayFrame={(name, time, frameIdx) => {
           setBrowsingVideo(null)
-          setSelectedVideo({ name, time, frameIdx })
+          openPlayer(name, time, frameIdx)
         }}
       />
     </main>

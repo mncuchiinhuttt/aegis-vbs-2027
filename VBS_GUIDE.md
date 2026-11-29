@@ -242,6 +242,15 @@ Findings from that analysis are only possible with logs: longer text queries ten
 
 **Practical warning:** in 2023, several teams' logs were unusable — unrecoverable timestamps, incomplete records from logging failures — and those teams were dropped from the analysis. Teams also logged to inconsistent depths (10,000 results vs 5,000 vs 1,000) and in inconsistent units (frames vs. predefined shot IDs), which had to be normalized [4]. If you participate, treat logging as a first-class requirement, test it before the event, and log generously.
 
+### 7.1 Full-Scale Interaction Logging & RIVALS Support (ICMR '26 Methodology)
+
+Following Jäckl et al. (*What Drove Success at the 15th Video Browser Showdown? A Comprehensive Interaction-Logging Analysis*, ICMR '26, DOI `10.1145/3805622.3810635`), this system implements full-scale interaction and result logging aligned with the post-competition **RIVALS** visualization methodology and **DRES v2 OpenAPI** (`QueryEventLog` and `QueryResultLog`):
+
+- **Hierarchical Interaction Taxonomy:** All frontend and backend actions are classified into five top-level categories (`Formulation`, `Query Submission`, `Traversing`, `Browsing` [split into `Inter-Video` inspection/filtering and `Intra-Video` video player & summary inspection], `Answer Submission`, and `Other`), plus `triggers_display_reload` flags and strict DRES `QueryEventCategory` mappings (`TEXT`, `IMAGE`, `SKETCH`, `FILTER`, `BROWSING`, `COOPERATION`, `OTHER`).
+- **Strict DRES v2 Payloads:** `webapp/backend/dres_client.py` constructs `QueryEventLog` (`POST /api/v2/log/query/{evaluationId}`) and `QueryResultLog` (`POST /api/v2/log/result/{evaluationId}`) payloads with normalized `mediaItemName`, integer millisecond timestamps (`start`, `end`), and full ranked result lists (`RankedAnswer`).
+- **Local-First Persistence & Batched Telemetry:** Client UI events (`text_input`, `viewport_visible`, `result_hover`, `result_scroll`, `history_back`/`history_forward`, video player play/pause/seek, and video summary inspection) are buffered by `interactionLogger.ts`, flushed to `POST /api/logs/events`, and written locally to `webapp/backend/logs/` (`interaction_log.jsonl`, `dres_query_logs.jsonl`, `dres_result_logs.jsonl`) before best-effort background dispatch to DRES.
+- **Runtime Controls & Export:** `GET /api/logs/status`, `POST /api/logs/config`, and `GET /api/logs/export?format=rivals|dres|jsonl` (also exposed in the Live Search DRES bar) allow toggling logging, inspecting DRES push counters, and downloading RIVALS-ready analytics (including `time_by_category_ms`, inter-query intervals, display-reload intervals, and unique explored frames) or strict DRES v2 JSON archives.
+
 ---
 
 ## 8. Datasets

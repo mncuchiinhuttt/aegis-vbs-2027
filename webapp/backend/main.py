@@ -9,8 +9,8 @@ import subprocess
 import threading
 import tempfile
 from pathlib import Path
-from typing import Optional, List
-from pydantic import BaseModel
+from typing import Any, Optional, List
+from pydantic import BaseModel, Field
 from PIL import Image
 import io
 
@@ -145,11 +145,14 @@ def _check_avs_duplicate(task_id: str, video_name: Optional[str], force: bool, s
 def _dres_config():
     """
     Reads DRES_BASE_URL/DRES_USERNAME/DRES_PASSWORD/DRES_EVALUATION_ID from
-    the environment. `import config` first so inference-code/config.py's
-    load_dotenv() side effect has run at least once in this process (this
-    module has no separate .env loading of its own).
+    the environment. Best-effort `import config` first so inference-code/config.py's
+    load_dotenv() side effect runs when available, without failing in minimal
+    dashboard/test environments that omit python-dotenv.
     """
-    import config  # noqa: F401 - triggers load_dotenv() as a side effect
+    try:
+        import config  # noqa: F401 - triggers load_dotenv() as a side effect
+    except ImportError:
+        pass
     return {
         "base_url": os.getenv("DRES_BASE_URL", ""),
         "username": os.getenv("DRES_USERNAME", ""),
@@ -352,20 +355,24 @@ class SearchRequest(BaseModel):
     # before the Type-1 VLM rerank, so retrieval and rerank can be scored from
     # one pass (same HyDE text, same candidates).
     include_retrieval_stage: bool = False
+    task_mode: Optional[str] = None
 
 class FeedbackRequest(BaseModel):
     positive_ids: List[str] = []
     negative_ids: List[str] = []
     top_k: int = 20
+    task_mode: Optional[str] = None
 
 class QueryByExampleRequest(BaseModel):
     point_id: str
     top_k: int = 20
+    task_mode: Optional[str] = None
 
 class TemporalSearchRequest(BaseModel):
     queries: List[str]
     window_frames: int = 150
     top_k: int = 15
+    task_mode: Optional[str] = None
 
 class DresSubmitRequest(BaseModel):
     task_id: str
@@ -377,11 +384,33 @@ class DresSubmitRequest(BaseModel):
     # simply omit video_name.
     video_name: Optional[str] = None
     force: bool = False
+    task_mode: Optional[str] = None
 
 class InVideoSearchRequest(BaseModel):
     query: str
     video_name: str
     dataset_dir: Optional[str] = None
+    task_mode: Optional[str] = None
+
+class ClientLogEvent(BaseModel):
+    action: str
+    details: dict[str, Any] = Field(default_factory=dict)
+    value: Optional[str] = None
+    timestamp_ms: Optional[int] = None
+    task_mode: Optional[str] = None
+    task_id: Optional[str] = None
+    task_name: Optional[str] = None
+
+class ClientLogBatchRequest(BaseModel):
+    events: List[ClientLogEvent] = Field(default_factory=list)
+
+class LoggingConfigRequest(BaseModel):
+    enabled: Optional[bool] = None
+    operator_id: Optional[str] = None
+    task_id: Optional[str] = None
+    task_name: Optional[str] = None
+    task_mode: Optional[str] = None
+    collection_name: Optional[str] = None
 
 # 4. Helper to Get DB Stats
 def get_qdrant_stats():
@@ -553,6 +582,27 @@ async def run_search(request: SearchRequest):
         retrieval_stage = None
 
         if not candidates:
+            search_action = "vqa_query" if request.type == 2 else ("temporal_query" if request.type == 3 else "text_query")
+            search_sort = "vqa" if request.type == 2 else ("temporal_alignment" if request.type == 3 else ("vlm_rerank" if config.TYPE1_VLM_RERANK_ENABLED else "rrf"))
+            interaction_log.log_query(
+                search_action,
+                resolved_query,
+                [],
+                dres_config=_dres_config(),
+                session_id=_dres_session_id,
+                sort_type=search_sort,
+                task_mode=request.task_mode,
+                extra={
+                    "raw_query": request.query,
+                    "resolved_query": resolved_query,
+                    "query_type": request.type,
+                    "exact": request.exact,
+                    "verify": request.verify,
+                    "hnsw_ef": request.hnsw_ef,
+                    "clarification_boost_applied": clarification_boost_applied,
+                    "empty_candidates": True,
+                },
+            )
             return {
                 "query": request.query,
                 "type": request.type,
@@ -682,9 +732,26 @@ async def run_search(request: SearchRequest):
                     }
                 })
                 
+        search_action = "vqa_query" if request.type == 2 else ("temporal_query" if request.type == 3 else "text_query")
+        search_sort = "vqa" if request.type == 2 else ("temporal_alignment" if request.type == 3 else ("vlm_rerank" if config.TYPE1_VLM_RERANK_ENABLED else "rrf"))
         interaction_log.log_query(
-            "search", resolved_query, [r.get("id") for r in results],
-            dres_config=_dres_config(), session_id=_dres_session_id,
+            search_action,
+            resolved_query,
+            results,
+            dres_config=_dres_config(),
+            session_id=_dres_session_id,
+            sort_type=search_sort,
+            task_mode=request.task_mode,
+            extra={
+                "raw_query": request.query,
+                "resolved_query": resolved_query,
+                "query_type": request.type,
+                "exact": request.exact,
+                "verify": request.verify,
+                "hnsw_ef": request.hnsw_ef,
+                "clarification_asked": bool(clarification_question),
+                "clarification_boost_applied": clarification_boost_applied,
+            },
         )
         return {
             "query": request.query,
@@ -746,10 +813,18 @@ def run_feedback(request: FeedbackRequest):
         results = [{"rank": idx + 1, "score": hit["score"], "id": hit["id"], "payload": hit["payload"]}
                    for idx, hit in enumerate(hits)]
         interaction_log.log_query(
-            "feedback",
+            "rocchio_feedback",
             f"positive={request.positive_ids} negative={request.negative_ids}",
-            [r["id"] for r in results],
-            dres_config=_dres_config(), session_id=_dres_session_id,
+            results,
+            dres_config=_dres_config(),
+            session_id=_dres_session_id,
+            sort_type="rocchio",
+            task_mode=request.task_mode,
+            extra={
+                "positive_ids": request.positive_ids,
+                "negative_ids": request.negative_ids,
+                "top_k": request.top_k,
+            },
         )
         return {"results": results}
     except Exception as e:
@@ -776,8 +851,14 @@ def run_query_by_example(request: QueryByExampleRequest):
         results = [{"rank": idx + 1, "score": hit["score"], "id": hit["id"], "payload": hit["payload"]}
                    for idx, hit in enumerate(hits)]
         interaction_log.log_query(
-            "query_by_example", f"point_id={request.point_id}", [r["id"] for r in results],
-            dres_config=_dres_config(), session_id=_dres_session_id,
+            "query_by_example",
+            f"point_id={request.point_id}",
+            results,
+            dres_config=_dres_config(),
+            session_id=_dres_session_id,
+            sort_type="visual_similarity",
+            task_mode=request.task_mode,
+            extra={"point_id": request.point_id, "top_k": request.top_k},
         )
         return {"results": results}
     except HTTPException:
@@ -788,7 +869,11 @@ def run_query_by_example(request: QueryByExampleRequest):
         raise HTTPException(status_code=500, detail=f"Query-by-example failed: {str(e)}")
 
 @app.post("/api/search-by-image")
-async def run_search_by_image(file: UploadFile = File(...), top_k: int = Form(20)):
+async def run_search_by_image(
+    file: UploadFile = File(...),
+    top_k: int = Form(20),
+    task_mode: Optional[str] = Form(None),
+):
     """
     KIS-V (Visual KIS, VBS_GUIDE.md §4.1): the operator is shown a short
     clip on the projector - not a text description - so the natural query
@@ -809,8 +894,14 @@ async def run_search_by_image(file: UploadFile = File(...), top_k: int = Form(20
         results = [{"rank": idx + 1, "score": hit["score"], "id": hit["id"], "payload": hit["payload"]}
                    for idx, hit in enumerate(hits)]
         interaction_log.log_query(
-            "search_by_image", f"uploaded_image:{file.filename}", [r["id"] for r in results],
-            dres_config=_dres_config(), session_id=_dres_session_id,
+            "search_by_image",
+            f"uploaded_image:{file.filename}",
+            results,
+            dres_config=_dres_config(),
+            session_id=_dres_session_id,
+            sort_type="visual_similarity",
+            task_mode=task_mode,
+            extra={"filename": file.filename, "top_k": top_k},
         )
         return {"results": results}
     except HTTPException:
@@ -821,7 +912,11 @@ async def run_search_by_image(file: UploadFile = File(...), top_k: int = Form(20
         raise HTTPException(status_code=500, detail=f"Search-by-image failed: {str(e)}")
 
 @app.post("/api/search-by-video")
-async def run_search_by_video(file: UploadFile = File(...), top_k: int = Form(20)):
+async def run_search_by_video(
+    file: UploadFile = File(...),
+    top_k: int = Form(20),
+    task_mode: Optional[str] = Form(None),
+):
     """
     KIS-V clip search: sample representative frames from the uploaded visual
     prompt, embed each frame, and merge the strongest indexed matches. The
@@ -887,9 +982,16 @@ async def run_search_by_video(file: UploadFile = File(...), top_k: int = Form(20
         interaction_log.log_query(
             "search_by_video",
             f"uploaded_video:{file.filename}",
-            [result["id"] for result in results],
+            results,
             dres_config=_dres_config(),
             session_id=_dres_session_id,
+            sort_type="visual_clip_similarity",
+            task_mode=task_mode,
+            extra={
+                "filename": file.filename,
+                "sampled_frames": len(sampled_frames),
+                "top_k": top_k,
+            },
         )
         return {"results": results, "sampled_frames": len(sampled_frames)}
     except HTTPException:
@@ -931,9 +1033,18 @@ def run_temporal_search(request: TemporalSearchRequest):
             for idx, m in enumerate(matches)
         ]
         interaction_log.log_query(
-            "temporal_search", " -> ".join(request.queries),
-            [r["video_name"] for r in results],
-            dres_config=_dres_config(), session_id=_dres_session_id,
+            "temporal_query",
+            " -> ".join(request.queries),
+            results,
+            dres_config=_dres_config(),
+            session_id=_dres_session_id,
+            sort_type="temporal_chain",
+            task_mode=request.task_mode,
+            extra={
+                "queries": request.queries,
+                "window_frames": request.window_frames,
+                "top_k": request.top_k,
+            },
         )
         return {"queries": request.queries, "results": results}
     except Exception as e:
@@ -954,9 +1065,20 @@ def browse_video(video_name: str):
         points = searcher.get_all_points_for_video(video_name)
         points = [p for p in points if p["payload"].get("frame_idx") is not None]
         points.sort(key=lambda p: p["payload"]["frame_idx"])
+        response_frames = [{"id": p["id"], "payload": p["payload"]} for p in points]
+        interaction_log.log_query(
+            "video_summary",
+            video_name,
+            response_frames,
+            dres_config=_dres_config(),
+            session_id=_dres_session_id,
+            sort_type="chronological",
+            result_set_availability="all",
+            extra={"video_name": video_name},
+        )
         return {
             "video_name": video_name,
-            "frames": [{"id": p["id"], "payload": p["payload"]} for p in points],
+            "frames": response_frames,
         }
     except Exception as e:
         import traceback
@@ -986,6 +1108,16 @@ async def run_in_video_search(request: InVideoSearchRequest):
         # if it's the only thing left, the video has no indexed frames at all.
         candidates = [c for c in candidates if c["id"] != "seed"]
         if not candidates:
+            interaction_log.log_query(
+                "intra_video_query",
+                f"{request.video_name}: {request.query}",
+                [],
+                dres_config=_dres_config(),
+                session_id=_dres_session_id,
+                sort_type="in_video_vqa",
+                task_mode=request.task_mode,
+                extra={"video_name": request.video_name, "query": request.query, "empty_candidates": True},
+            )
             return {"query": request.query, "video_name": request.video_name, "results": [],
                     "message": f"No indexed frames found for video '{request.video_name}'."}
 
@@ -994,6 +1126,16 @@ async def run_in_video_search(request: InVideoSearchRequest):
         top_candidates = reranker.rerank_type2_vqa(request.query, sub_queries, candidates[:10], dataset_dir)
 
         results = [_public_vqa_result(candidate, idx) for idx, candidate in enumerate(top_candidates)]
+        interaction_log.log_query(
+            "intra_video_query",
+            f"{request.video_name}: {request.query}",
+            results,
+            dres_config=_dres_config(),
+            session_id=_dres_session_id,
+            sort_type="in_video_vqa",
+            task_mode=request.task_mode,
+            extra={"video_name": request.video_name, "query": request.query},
+        )
         return {"query": request.query, "video_name": request.video_name, "results": results}
     except Exception as e:
         import traceback
@@ -1070,6 +1212,13 @@ def dres_login():
         _dres_session_id = dres_client.login(cfg["base_url"], cfg["username"], cfg["password"])
     except dres_client.DresError as e:
         raise HTTPException(status_code=502, detail=str(e))
+    interaction_log.log_interaction(
+        "dres_login",
+        {"base_url": cfg["base_url"], "evaluation_id": cfg["evaluation_id"]},
+        dres_config=cfg,
+        session_id=_dres_session_id,
+        value=cfg["evaluation_id"] or cfg["base_url"],
+    )
     return {"status": "ok"}
 
 @app.get("/api/dres/current-task")
@@ -1081,7 +1230,17 @@ def dres_current_task():
     if not cfg["evaluation_id"]:
         raise HTTPException(status_code=400, detail="DRES_EVALUATION_ID not configured")
     try:
-        return dres_client.get_current_task(cfg["base_url"], _dres_session_id, cfg["evaluation_id"])
+        task_data = dres_client.get_current_task(cfg["base_url"], _dres_session_id, cfg["evaluation_id"])
+        changed, norm_task = interaction_log.set_active_task(task_data)
+        if changed and norm_task:
+            interaction_log.log_interaction(
+                "task_loaded",
+                norm_task,
+                dres_config=cfg,
+                session_id=_dres_session_id,
+                value=norm_task.get("task_id") or norm_task.get("task_name") or "",
+            )
+        return task_data
     except dres_client.DresError as e:
         raise HTTPException(status_code=502, detail=str(e))
 
@@ -1111,6 +1270,14 @@ def dres_submit(request: DresSubmitRequest):
         request.task_id, request.video_name, request.force, _avs_submitted_by_task
     )
     if duplicate_warning is not None:
+        interaction_log.log_interaction(
+            "answer_duplicate_blocked",
+            duplicate_warning,
+            dres_config=cfg,
+            session_id=_dres_session_id,
+            value=request.video_name or request.task_id,
+            task_mode=request.task_mode,
+        )
         raise HTTPException(status_code=409, detail=duplicate_warning)
 
     try:
@@ -1119,19 +1286,91 @@ def dres_submit(request: DresSubmitRequest):
         )
         if request.video_name:
             _avs_submitted_by_task.setdefault(request.task_id, set()).add(request.video_name)
+        is_text_answer = (
+            isinstance(request.payload, dict)
+            and "text" in request.payload
+            and not request.payload.get("mediaItemName")
+        )
+        submit_action = "text_answer" if is_text_answer else "image_answer"
+        submit_value = (
+            str(request.payload.get("text"))
+            if is_text_answer
+            else str(request.payload.get("mediaItemName") or request.video_name or request.task_id)
+        )
         interaction_log.log_interaction(
-            "dres_submit",
+            submit_action,
             {
                 "task_id": request.task_id,
                 "payload": request.payload,
                 "video_name": request.video_name,
+                "force": request.force,
                 "result": result,
             },
-            dres_config=cfg, session_id=_dres_session_id,
+            dres_config=cfg,
+            session_id=_dres_session_id,
+            value=submit_value,
+            task_mode=request.task_mode,
         )
         return result
     except dres_client.DresError as e:
         raise HTTPException(status_code=502, detail=str(e))
+
+# 5c. Full-Scale Interaction Logging & RIVALS / DRES v2 Export
+
+@app.post("/api/logs/events")
+def post_log_events(request: ClientLogBatchRequest):
+    """Receive batched client interaction events and dispatch DRES QueryEventLog."""
+    cfg = _dres_config()
+    entries = interaction_log.log_interaction_batch(
+        [ev.model_dump() for ev in request.events],
+        dres_config=cfg,
+        session_id=_dres_session_id,
+    )
+    return {"logged": len(entries)}
+
+@app.get("/api/logs/status")
+def get_logs_status():
+    """Return current logging status, active task context, and event/push counts."""
+    return interaction_log.get_logging_status()
+
+@app.post("/api/logs/config")
+def update_logs_config(request: LoggingConfigRequest):
+    """Toggle full-scale logging or update operator/task context at runtime."""
+    return interaction_log.configure_logging(
+        enabled=request.enabled,
+        operator_id=request.operator_id,
+        task_id=request.task_id,
+        task_name=request.task_name,
+        task_mode=request.task_mode,
+        collection_name=request.collection_name,
+    )
+
+@app.get("/api/logs/export")
+def export_logs(format: str = "rivals", task_id: Optional[str] = None):
+    """Export logs as RIVALS analysis bundle, strict DRES v2 JSON, or raw JSONL."""
+    fmt = (format or "rivals").strip().lower()
+    if fmt == "rivals":
+        payload = interaction_log.build_rivals_export(task_id=task_id)
+        return Response(
+            content=json.dumps(payload, ensure_ascii=False, indent=2),
+            media_type="application/json",
+            headers={"Content-Disposition": 'attachment; filename="vbs_rivals_logs.json"'},
+        )
+    if fmt == "dres":
+        payload = interaction_log.build_dres_export(task_id=task_id)
+        return Response(
+            content=json.dumps(payload, ensure_ascii=False, indent=2),
+            media_type="application/json",
+            headers={"Content-Disposition": 'attachment; filename="vbs_dres_v2_logs.json"'},
+        )
+    if fmt == "jsonl":
+        raw_jsonl = interaction_log.read_raw_jsonl(task_id=task_id)
+        return Response(
+            content=raw_jsonl,
+            media_type="application/x-ndjson",
+            headers={"Content-Disposition": 'attachment; filename="interaction_log.jsonl"'},
+        )
+    raise HTTPException(status_code=400, detail="Unsupported export format. Use 'rivals', 'dres', or 'jsonl'.")
 
 # 6. Preprocessing Subprocess Runner
 

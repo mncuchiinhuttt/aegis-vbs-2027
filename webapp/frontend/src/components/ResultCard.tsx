@@ -1,3 +1,4 @@
+import { useEffect, useRef } from "react"
 import {
   Play,
   Tag,
@@ -14,6 +15,7 @@ import {
 } from "lucide-react"
 import { Card, CardFooter } from "@/components/ui/card"
 import { Badge } from "@/components/ui/badge"
+import { interactionLogger } from "@/lib/interactionLogger"
 
 const BACKEND_URL = import.meta.env.VITE_BACKEND_URL || ""
 
@@ -47,6 +49,7 @@ export interface ResultHit {
 interface ResultCardProps {
   hit: ResultHit
   idx: number
+  resultSetId?: string
   isExpanded: boolean
   onToggleExpand: () => void
   onPlay: (videoName: string, time: number, frameIdx?: number | null) => void
@@ -67,6 +70,7 @@ interface ResultCardProps {
 export function ResultCard({
   hit,
   idx,
+  resultSetId,
   isExpanded,
   onToggleExpand,
   onPlay,
@@ -91,8 +95,108 @@ export function ResultCard({
   else if (evidenceTimestamp != null) frameParams.set("timestamp", String(evidenceTimestamp))
   const frameUrl = `${BACKEND_URL}/api/media/frame?${frameParams.toString()}`
 
+  const cardRef = useRef<HTMLDivElement>(null)
+  const visibleLoggedRef = useRef<Set<string>>(new Set())
+  const hoverStartRef = useRef<number | null>(null)
+
+  useEffect(() => {
+    const el = cardRef.current
+    if (!el || typeof IntersectionObserver === "undefined") return
+    const setId = resultSetId || "default"
+    const key = `${setId}:${hit.id}`
+    if (visibleLoggedRef.current.has(key)) return
+
+    let dwellTimer: number | null = null
+    const observer = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          if (entry.isIntersecting && entry.intersectionRatio >= 0.5) {
+            if (dwellTimer === null && !visibleLoggedRef.current.has(key)) {
+              dwellTimer = window.setTimeout(() => {
+                dwellTimer = null
+                if (!visibleLoggedRef.current.has(key)) {
+                  visibleLoggedRef.current.add(key)
+                  interactionLogger.track("viewport_visible", {
+                    result_set_id: setId,
+                    rank: idx + 1,
+                    id: hit.id,
+                    source_file: videoName,
+                    frame_idx: evidenceFrameIdx,
+                    timestamp_ms: evidenceTimestamp != null ? Math.round(evidenceTimestamp * 1000) : null,
+                  })
+                }
+              }, 300)
+            }
+          } else if (dwellTimer !== null) {
+            window.clearTimeout(dwellTimer)
+            dwellTimer = null
+          }
+        }
+      },
+      { threshold: 0.5 }
+    )
+
+    observer.observe(el)
+    return () => {
+      if (dwellTimer !== null) window.clearTimeout(dwellTimer)
+      observer.disconnect()
+    }
+  }, [resultSetId, hit.id, idx, videoName, evidenceFrameIdx, evidenceTimestamp])
+
+  const handleMouseEnter = () => {
+    hoverStartRef.current = Date.now()
+  }
+
+  const handleMouseLeave = () => {
+    if (hoverStartRef.current === null) return
+    const dwellMs = Date.now() - hoverStartRef.current
+    hoverStartRef.current = null
+    if (dwellMs >= 300) {
+      interactionLogger.track("result_hover", {
+        result_set_id: resultSetId || "default",
+        rank: idx + 1,
+        id: hit.id,
+        source_file: videoName,
+        dwell_ms: dwellMs,
+      })
+    }
+  }
+
+  const handleToggleMetadata = () => {
+    interactionLogger.track("toggle_video_info", {
+      expanded: !isExpanded,
+      rank: idx + 1,
+      id: hit.id,
+      source_file: videoName,
+    })
+    onToggleExpand()
+  }
+
+  const handlePositiveFeedback = () => {
+    interactionLogger.track("add_positive", {
+      id: hit.id,
+      rank: idx + 1,
+      source_file: videoName,
+    }, hit.id)
+    onFeedback(hit.id, true)
+  }
+
+  const handleNegativeFeedback = () => {
+    interactionLogger.track("add_negative", {
+      id: hit.id,
+      rank: idx + 1,
+      source_file: videoName,
+    }, hit.id)
+    onFeedback(hit.id, false)
+  }
+
   return (
-    <Card className="tech-card overflow-hidden flex flex-col justify-between">
+    <Card
+      ref={cardRef}
+      onMouseEnter={handleMouseEnter}
+      onMouseLeave={handleMouseLeave}
+      className="tech-card overflow-hidden flex flex-col justify-between"
+    >
       <div>
         <div className="relative group aspect-video bg-slate-100 flex items-center justify-center overflow-hidden border-b border-slate-100">
           <img
@@ -232,7 +336,7 @@ export function ResultCard({
       <CardFooter className="px-5 pb-5 pt-0 flex flex-col gap-2 border-t border-slate-100 mt-4 pt-3">
         <div className="flex justify-between w-full">
           <button
-            onClick={onToggleExpand}
+            onClick={handleToggleMetadata}
             className="flex items-center gap-1 text-xs font-bold text-slate-400 hover:text-indigo-600 transition-colors"
           >
             {isExpanded ? <>Hide Metadata<ChevronUp className="h-4 w-4" /></> : <>Inspect Metadata<ChevronDown className="h-4 w-4" /></>}
@@ -251,14 +355,14 @@ export function ResultCard({
             (backend) / Phase D (this UI) of the batch-to-interactive plan. */}
         <div className="flex flex-wrap gap-1.5 w-full pt-1">
           <button
-            onClick={() => onFeedback(hit.id, true)}
+            onClick={handlePositiveFeedback}
             title="Mark relevant (Rocchio feedback)"
             className="bg-emerald-50 hover:bg-emerald-100 border border-emerald-100 text-emerald-700 text-xs font-bold px-2 py-1 rounded-lg flex items-center gap-1 transition-colors"
           >
             <ThumbsUp className="h-3 w-3" />
           </button>
           <button
-            onClick={() => onFeedback(hit.id, false)}
+            onClick={handleNegativeFeedback}
             title="Mark not relevant (Rocchio feedback)"
             className="bg-red-50 hover:bg-red-100 border border-red-100 text-red-700 text-xs font-bold px-2 py-1 rounded-lg flex items-center gap-1 transition-colors"
           >
